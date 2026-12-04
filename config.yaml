@@ -1,6 +1,6 @@
 # Cosmo configuration template: the current recipe (exp008 VAE, exp025 world-action model)
 # on all 40 LIBERO tasks. For an experiment, copy this file and edit only the copy
-# (see experiment.md). Train in two stages:
+# (the experiment guideline is experiment.md on the exp branch). Train in two stages:
 #   .venv/bin/python train_vae.py --config <config>
 #   .venv/bin/python train_wam.py --config <config>
 vae:
@@ -38,7 +38,11 @@ wam:
     history_len: 8  # history frames (K)
     frame_chunk: 8  # future frames and states generated per call (F)
     action_chunk: 8  # future actions generated per call (A)
-    condition_tokens: false  # true: instruction, state and past actions as tokens (timesteps stay in adaLN)
+    current_frame: false  # true: also feed the latest frame's latent uncompressed (extra patch-embedding channels)
+    dino_model: null  # e.g. "facebook/dinov2-small": DINOv2 features of the current frame as an extra input (dino.py)
+    cond_mlp: false  # true: residual MLP mixing the 6 global conditioning embeddings (zero-init)
+    cond_mlp_hidden_dim: 512  # hidden width of cond_mlp (defaults to d_model when omitted)
+    cond_mlp_layers: 2  # number of linear layers in cond_mlp
     no_actions: 7  # LIBERO: 6-D end-effector delta + gripper; SO-101: 6 joints
     obs_len: 7  # LIBERO eef_pose: position, axis-angle, gripper width; SO-101 state: 6
   diffusion:  # linear schedule, v-prediction, DDIM sampling
@@ -57,7 +61,7 @@ wam:
       - pick_up_the_ketchup_and_place_it_in_the_basket
       - pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate
       - put_both_moka_pots_on_the_stove
-    val_fraction: 0.2  # held-out episodes of every training task
+    val_fraction: 0.2  # held-out episodes of every training task; 0: train on all (val metrics then use training episodes)
     vae_checkpoint: "runs/vae/best.pt"
     init_checkpoint: null  # fine-tune from this WAM checkpoint
     keep_init_stats: false  # fine-tune: normalize with the init checkpoint's statistics instead of this data's

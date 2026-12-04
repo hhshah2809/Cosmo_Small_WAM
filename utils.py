@@ -62,6 +62,8 @@ def split_episodes(files, fraction, seed):
     """Shuffle whole episodes with a fixed seed and hold out a fraction: (train, val).
     Every trainer uses this, so the same directory, fraction and seed give the same split."""
     files = sorted(files)
+    if fraction <= 0:  # train on everything
+        return files, []
     random.Random(seed).shuffle(files)
     val_count = min(len(files) - 1, max(1, int(len(files) * fraction)))
     return files[val_count:], files[:val_count]

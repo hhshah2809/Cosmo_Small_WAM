@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside Cosmo</title>
+<meta name="description" content="How a small world-action model works: a VAE, one diffusion transformer over frame, action and state tokens, two noise levels for three jobs, the training step and the robot control loop, explained with diagrams.">
+<style>
+  :root {
+    --bg: #fbfaf8; --fg: #1d1d1f; --muted: #5b5b63; --rule: #e3e1dc; --card: #f2f0ec; --accent: #2f5bd3;
+    --obs: #e6f0e3; --act: #fbe8dc; --st: #eee5f6; --core: #e4ebfb; --neutral: #f1efea; --stroke: #85858f; --hl: #2f5bd3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141416; --fg: #ececf0; --muted: #a2a2ad; --rule: #2c2c31; --card: #1d1d21; --accent: #8aa8ff;
+      --obs: #1e2f1f; --act: #3a2518; --st: #2b2137; --core: #1f2740; --neutral: #232327; --stroke: #73737e; --hl: #8aa8ff;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141416; --fg: #ececf0; --muted: #a2a2ad; --rule: #2c2c31; --card: #1d1d21; --accent: #8aa8ff;
+    --obs: #1e2f1f; --act: #3a2518; --st: #2b2137; --core: #1f2740; --neutral: #232327; --stroke: #73737e; --hl: #8aa8ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 17px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  main { max-width: 780px; margin: 0 auto; padding: 48px 16px 80px; }
+  .kicker { color: var(--accent); font-weight: 600; font-size: 0.9rem; letter-spacing: 0.04em; text-transform: uppercase; margin: 0 0 8px; }
+  h1 { font-size: 2.15rem; line-height: 1.2; margin: 0 0 14px; letter-spacing: -0.01em; }
+  .lede { color: var(--muted); font-size: 1.12rem; margin: 0 0 18px; }
+  .meta a { color: var(--accent); }
+  h2 { font-size: 1.45rem; margin: 52px 0 10px; }
+  h2 .n { color: var(--accent); margin-right: 8px; }
+  a { color: var(--accent); }
+  figure { margin: 26px 0 30px; }
+  figure img { width: 100%; height: auto; border-radius: 10px; display: block; }
+  figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 10px; text-align: center; }
+  .diagram { overflow-x: auto; background: var(--card); border-radius: 14px; padding: 14px 10px; }
+  .diagram svg { width: 100%; height: auto; display: block; }
+  @media (max-width: 640px) { .diagram svg { min-width: 640px; } h1 { font-size: 1.75rem; } }
+  .note { background: var(--card); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 10px 16px; margin: 18px 0; }
+  .note p { margin: 4px 0; }
+  ul { padding-left: 22px; }
+  li { margin: 4px 0; }
+  code { background: var(--card); padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+  footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 0.92rem; }
+  /* diagram styling */
+  svg text { font-family: inherit; fill: var(--fg); font-size: 14px; }
+  svg text.s { font-size: 12px; fill: var(--muted); }
+  svg text.b { font-weight: 600; }
+  svg rect, svg polygon, svg circle { stroke: var(--stroke); stroke-width: 1; }
+  svg .obs { fill: var(--obs); } svg .act { fill: var(--act); } svg .st { fill: var(--st); }
+  svg .core { fill: var(--core); } svg .neutral { fill: var(--neutral); }
+  svg .flow { stroke: var(--stroke); stroke-width: 1.5; fill: none; }
+  svg .dash { stroke-dasharray: 5 4; }
+  svg .hl { stroke: var(--hl); stroke-width: 2.5; fill: none; }
+  svg .head { fill: var(--stroke); stroke: none; }
+  svg .hlfill { fill: var(--hl); stroke: none; opacity: 0.16; }
+</style>
+</head>
+<body>
+<main>
+<p class="kicker">Robot learning · world models</p>
+<h1>Inside Cosmo: one small network that imagines the future and acts on it</h1>
+<p class="lede">How a 51M-parameter world-action model is put together and trained: from compressing camera frames, through a single
+diffusion transformer that generates frames, robot states and actions at once, to the loop that runs it on a real arm.</p>
+<p class="meta">Code, results and the full experiment log: <a href="https://github.com/Mandred009/Cosmo_Small_WAM">github.com/Mandred009/Cosmo_Small_WAM</a></p>
+
+<figure>
+  <video src="assets/so101_stack.mp4" controls autoplay muted loop playsinline preload="metadata" style="width:100%;border-radius:10px;display:block"></video>
+  <figcaption>The final model stacking cubes on a real SO-101 arm with only a wrist camera: the live view (left) next to the
+  frames the model imagines (right).</figcaption>
+</figure>
+
+<figure>
+  <img src="assets/dream_vs_sim.gif" alt="Left: an episode imagined by the model; right: the simulator replaying the same actions" loading="lazy">
+  <figcaption>The model imagining a whole episode (left) while a simulator replays the actions it chose (right).</figcaption>
+</figure>
+
+<p>A robot policy answers one question: <em>what should I do now?</em> A world model answers another: <em>what will I see if I do this?</em>
+A world-action model (WAM) answers both with one network. That forces it to learn how the scene moves, not only which action usually
+comes next, and it makes the model inspectable: you can watch what it expects to happen. Here is how Cosmo does it, piece by piece.</p>
+
+<!-- 1. VAE -->
+<h2><span class="n">1</span>Seeing in latents</h2>
+<p>Diffusion on raw 256×256 images would be far too expensive for one GPU, so a convolutional VAE first compresses every camera frame into
+a small latent grid. Everything the WAM sees and generates lives in this space, and the VAE decoder turns generated latents back into images.</p>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="VAE: a 256 by 256 frame is encoded to a 16 by 16 latent grid and decoded back">
+  <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="obs" x="16" y="58" width="128" height="74" rx="10"/>
+  <text x="80" y="90" text-anchor="middle" class="b">camera frame</text><text x="80" y="110" text-anchor="middle" class="s">256 × 256 × 3</text>
+  <polygon class="neutral" points="170,48 300,74 300,116 170,142"/>
+  <text x="228" y="92" text-anchor="middle" class="b">encoder</text><text x="228" y="110" text-anchor="middle" class="s">4 levels, ÷2 each</text>
+  <rect class="core" x="324" y="66" width="112" height="58" rx="10"/>
+  <text x="380" y="92" text-anchor="middle" class="b">latent</text><text x="380" y="110" text-anchor="middle" class="s">16 × 16 × 32</text>
+  <polygon class="neutral" points="460,74 590,48 590,142 460,116"/>
+  <text x="532" y="92" text-anchor="middle" class="b">decoder</text><text x="532" y="110" text-anchor="middle" class="s">mirror image</text>
+  <rect class="obs" x="616" y="58" width="128" height="74" rx="10"/>
+  <text x="680" y="90" text-anchor="middle" class="b">reconstruction</text><text x="680" y="110" text-anchor="middle" class="s">256 × 256 × 3</text>
+  <line class="flow" x1="144" y1="95" x2="168" y2="95" marker-end="url(#a1)"/>
+  <line class="flow" x1="300" y1="95" x2="322" y2="95" marker-end="url(#a1)"/>
+  <line class="flow" x1="436" y1="95" x2="458" y2="95" marker-end="url(#a1)"/>
+  <line class="flow" x1="590" y1="95" x2="614" y2="95" marker-end="url(#a1)"/>
+  <text x="380" y="176" text-anchor="middle" class="s">Trained first and then frozen. Loss: pixel MSE + a tiny KL term (β = 10⁻⁶), so the latent keeps detail.</text>
+  <text x="380" y="196" text-anchor="middle" class="s">The WAM always uses the latent mean, which is deterministic and noise-free.</text>
+</svg></div>
+<figcaption>A 48× compression per frame (256×256×3 values into 16×16×32). The WAM never touches pixels.</figcaption></figure>
+<p>One lesson from tuning it: with a standard KL weight the latents collapsed and carried almost no information. Weighting KL a thousand
+times less kept them informative, and using the mean rather than a random sample removed noise the WAM would otherwise have to model.</p>
+
+<!-- 2. Tokens -->
+<h2><span class="n">2</span>Everything becomes one token sequence</h2>
+<p>The WAM is a transformer, so frames, actions and robot states all have to become tokens. The trick is to give the network the
+<em>noisy</em> versions of what it must generate, next to the clean context it can rely on.</p>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 410" role="img" aria-label="Tokenization: history and noisy future frames become 64 frame tokens, DINOv2 features of the current frame are added to them, noisy actions and states become 8 tokens each">
+  <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text x="16" y="22" class="s">inputs</text><text x="600" y="22" class="s">token sequence</text>
+  <!-- history -->
+  <rect class="obs" x="16" y="34" width="170" height="50" rx="9"/><text x="28" y="56" class="b">last 8 frames</text><text x="28" y="74" class="s">clean latents (context)</text>
+  <rect class="neutral" x="214" y="34" width="168" height="50" rx="9"/><text x="226" y="56">history encoder</text><text x="226" y="74" class="s">1×1 convs, 8 → 1 map</text>
+  <!-- future -->
+  <rect class="obs" x="16" y="104" width="170" height="50" rx="9"/><text x="28" y="126" class="b">next 8 frames</text><text x="28" y="144" class="s">noisy latents (to generate)</text>
+  <rect class="neutral" x="400" y="70" width="170" height="64" rx="9"/><text x="412" y="94">stack as channels,</text><text x="412" y="112">patchify 2 × 2</text><text x="412" y="128" class="s">+ position encoding</text>
+  <line class="flow" x1="186" y1="59" x2="212" y2="59" marker-end="url(#a2)"/>
+  <path class="flow" d="M382 59 C 392 59, 390 92, 398 92" marker-end="url(#a2)"/>
+  <path class="flow" d="M186 129 C 300 129, 330 112, 398 112" marker-end="url(#a2)"/>
+  <!-- actions / states -->
+  <rect class="act" x="16" y="184" width="170" height="50" rx="9"/><text x="28" y="206" class="b">next 8 actions</text><text x="28" y="224" class="s">noisy (to generate)</text>
+  <rect class="neutral" x="400" y="184" width="170" height="50" rx="9"/><text x="412" y="206">linear</text><text x="412" y="224" class="s">+ learned position per step</text>
+  <rect class="st" x="16" y="254" width="170" height="50" rx="9"/><text x="28" y="276" class="b">next 8 robot states</text><text x="28" y="294" class="s">noisy (to generate)</text>
+  <rect class="neutral" x="400" y="254" width="170" height="50" rx="9"/><text x="412" y="276">linear</text><text x="412" y="294" class="s">+ learned position per step</text>
+  <line class="flow" x1="186" y1="209" x2="398" y2="209" marker-end="url(#a2)"/>
+  <line class="flow" x1="186" y1="279" x2="398" y2="279" marker-end="url(#a2)"/>
+  <!-- sequence -->
+  <rect class="obs" x="600" y="34" width="144" height="150" rx="9"/><text x="672" y="104" text-anchor="middle" class="b">64 frame</text><text x="672" y="122" text-anchor="middle" class="b">tokens</text>
+  <rect class="act" x="600" y="190" width="144" height="54" rx="9"/><text x="672" y="222" text-anchor="middle" class="b">8 action tokens</text>
+  <rect class="st" x="600" y="250" width="144" height="54" rx="9"/><text x="672" y="282" text-anchor="middle" class="b">8 state tokens</text>
+  <line class="flow" x1="570" y1="102" x2="598" y2="102" marker-end="url(#a2)"/>
+  <line class="flow" x1="570" y1="209" x2="598" y2="214" marker-end="url(#a2)"/>
+  <line class="flow" x1="570" y1="279" x2="598" y2="277" marker-end="url(#a2)"/>
+  <rect class="obs" x="16" y="324" width="170" height="50" rx="9"/><text x="28" y="346" class="b">current frame</text><text x="28" y="364" class="s">256 × 256 camera image</text>
+  <rect class="core" x="214" y="324" width="168" height="50" rx="9"/><text x="226" y="346">DINOv2-small</text><text x="226" y="364" class="s">frozen, pretrained</text>
+  <rect class="neutral" x="400" y="324" width="170" height="50" rx="9"/><text x="412" y="346">pool to 8 × 8, linear</text><text x="412" y="364" class="s">added to each frame token</text>
+  <line class="flow" x1="186" y1="349" x2="212" y2="349" marker-end="url(#a2)"/>
+  <line class="flow" x1="382" y1="349" x2="398" y2="349" marker-end="url(#a2)"/>
+  <path class="flow" d="M570 349 H 754 V 120 H 746" marker-end="url(#a2)"/>
+  <text x="744" y="398" text-anchor="end" class="s">80 tokens → 10 transformer blocks</text>
+</svg></div>
+<figcaption>Every frame token sees the same image patch across all 8 future frames and the compressed history, stacked as channels.</figcaption></figure>
+<p><strong>Why DINOv2 too?</strong> The VAE latents are trained to reconstruct pixels, not to say where the cube is, and on the robot
+the policy turned out to be very sensitive to the setup. Features from DINOv2, a frozen vision model pretrained on a huge image
+collection, describe objects and their positions robustly. Added to the frame tokens (with a projection that starts at zero, so
+fine-tuning starts from the pretrained model), they made the policy work in conditions where it had failed.</p>
+<p>Stacking the 8 future frames as channels of one token, instead of giving each frame its own tokens, keeps the sequence at 80 tokens
+and lets the model generate a whole chunk of the future in one pass. After the last block, small heads map each token group back: frame
+tokens to latent patches, action tokens to joint commands, state tokens to joint positions.</p>
+
+<!-- 3. Block -->
+<h2><span class="n">3</span>Inside a block: conditioning with adaLN-Zero</h2>
+<p>Information that is not being generated, such as the instruction, the current joint state, the last actions and the noise levels, enters
+through <em>conditioning</em> rather than as tokens. It is all summed into one vector that steers every block, the design used by the
+Diffusion Transformer (DiT).</p>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 350" role="img" aria-label="A transformer block: layer norm, scale and shift from the conditioning, attention or MLP, gate, residual; the conditioning vector is a sum of embeddings">
+  <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <!-- attention row -->
+  <text x="16" y="34" class="s">tokens in</text>
+  <rect class="neutral" x="86" y="44" width="92" height="44" rx="8"/><text x="132" y="71" text-anchor="middle">LayerNorm</text>
+  <rect class="core" x="200" y="44" width="122" height="44" rx="8"/><text x="261" y="64" text-anchor="middle">× (1+γ₁) + β₁</text><text x="261" y="80" text-anchor="middle" class="s">scale, shift</text>
+  <rect class="obs" x="344" y="44" width="132" height="44" rx="8"/><text x="410" y="71" text-anchor="middle">self-attention</text>
+  <rect class="core" x="498" y="44" width="86" height="44" rx="8"/><text x="541" y="64" text-anchor="middle">× α₁</text><text x="541" y="80" text-anchor="middle" class="s">gate</text>
+  <circle class="neutral" cx="626" cy="66" r="14"/><text x="626" y="71" text-anchor="middle" class="b">+</text>
+  <line class="flow" x1="20" y1="66" x2="84" y2="66" marker-end="url(#a3)"/>
+  <line class="flow" x1="178" y1="66" x2="198" y2="66" marker-end="url(#a3)"/>
+  <line class="flow" x1="322" y1="66" x2="342" y2="66" marker-end="url(#a3)"/>
+  <line class="flow" x1="476" y1="66" x2="496" y2="66" marker-end="url(#a3)"/>
+  <line class="flow" x1="584" y1="66" x2="610" y2="66" marker-end="url(#a3)"/>
+  <path class="flow dash" d="M50 66 C 50 18, 626 18, 626 50" marker-end="url(#a3)"/><text x="338" y="22" text-anchor="middle" class="s">residual</text>
+  <!-- mlp row -->
+  <path class="flow" d="M640 66 C 700 66, 700 128, 640 140 L 70 140 C 40 140, 40 164, 84 164" marker-end="url(#a3)"/>
+  <rect class="neutral" x="86" y="142" width="92" height="44" rx="8"/><text x="132" y="169" text-anchor="middle">LayerNorm</text>
+  <rect class="core" x="200" y="142" width="122" height="44" rx="8"/><text x="261" y="162" text-anchor="middle">× (1+γ₂) + β₂</text><text x="261" y="178" text-anchor="middle" class="s">scale, shift</text>
+  <rect class="obs" x="344" y="142" width="132" height="44" rx="8"/><text x="410" y="169" text-anchor="middle">MLP (4× wide)</text>
+  <rect class="core" x="498" y="142" width="86" height="44" rx="8"/><text x="541" y="162" text-anchor="middle">× α₂</text><text x="541" y="178" text-anchor="middle" class="s">gate</text>
+  <circle class="neutral" cx="626" cy="164" r="14"/><text x="626" y="169" text-anchor="middle" class="b">+</text>
+  <line class="flow" x1="178" y1="164" x2="198" y2="164" marker-end="url(#a3)"/>
+  <line class="flow" x1="322" y1="164" x2="342" y2="164" marker-end="url(#a3)"/>
+  <line class="flow" x1="476" y1="164" x2="496" y2="164" marker-end="url(#a3)"/>
+  <line class="flow" x1="584" y1="164" x2="610" y2="164" marker-end="url(#a3)"/>
+  <line class="flow" x1="640" y1="164" x2="740" y2="164" marker-end="url(#a3)"/><text x="690" y="154" text-anchor="middle" class="s">tokens out</text>
+  <!-- conditioning -->
+  <rect class="core" x="200" y="222" width="384" height="40" rx="8"/><text x="392" y="247" text-anchor="middle">conditioning vector → γ, β, α (all blocks, both rows)</text>
+  <line class="flow dash" x1="261" y1="222" x2="261" y2="190" marker-end="url(#a3)"/>
+  <line class="flow dash" x1="541" y1="222" x2="541" y2="190" marker-end="url(#a3)"/>
+  <rect class="neutral" x="16" y="296" width="106" height="40" rx="8"/><text x="69" y="312" text-anchor="middle" class="s">frames/states</text><text x="69" y="328" text-anchor="middle" class="s">noise level</text>
+  <rect class="neutral" x="138" y="296" width="106" height="40" rx="8"/><text x="191" y="312" text-anchor="middle" class="s">action</text><text x="191" y="328" text-anchor="middle" class="s">noise level</text>
+  <rect class="neutral" x="260" y="296" width="106" height="40" rx="8"/><text x="313" y="321" text-anchor="middle" class="s">instruction</text>
+  <rect class="neutral" x="382" y="296" width="106" height="40" rx="8"/><text x="435" y="312" text-anchor="middle" class="s">current</text><text x="435" y="328" text-anchor="middle" class="s">joint state</text>
+  <rect class="neutral" x="504" y="296" width="106" height="40" rx="8"/><text x="557" y="312" text-anchor="middle" class="s">last 7</text><text x="557" y="328" text-anchor="middle" class="s">actions</text>
+  <rect class="neutral" x="626" y="296" width="106" height="40" rx="8"/><text x="679" y="312" text-anchor="middle" class="s">history</text><text x="679" y="328" text-anchor="middle" class="s">noise level</text>
+  <line class="flow" x1="69" y1="296" x2="69" y2="280"/><line class="flow" x1="191" y1="296" x2="191" y2="280"/>
+  <line class="flow" x1="313" y1="296" x2="313" y2="280"/><line class="flow" x1="435" y1="296" x2="435" y2="280"/>
+  <line class="flow" x1="557" y1="296" x2="557" y2="280"/><line class="flow" x1="679" y1="296" x2="679" y2="280"/>
+  <line class="flow" x1="69" y1="280" x2="679" y2="280"/>
+  <line class="flow" x1="392" y1="280" x2="392" y2="264" marker-end="url(#a3)"/>
+  <text x="744" y="250" text-anchor="end" class="s">embed each, sum</text>
+</svg></div>
+<figcaption>The gates α start at zero, so every block starts as the identity and training opens it up gradually (the "Zero" in adaLN-Zero).</figcaption></figure>
+<p>"Adaptive layer norm" means the conditioning decides how each layer's activations are scaled and shifted, for every token at once. It is
+a cheap and very stable way to inject global information. (I also tried feeding the state and past actions as tokens instead. Losses
+improved but the policy got worse: the model started copying its own recent motion instead of looking at the scene.)</p>
+
+<!-- 4. Modes -->
+<h2><span class="n">4</span>One network, three jobs: two noise levels</h2>
+<p>Diffusion trains a network to remove noise of a given strength. Cosmo uses <strong>two independent noise levels</strong>: one for the frames
+and states, one for the actions (the idea comes from Unified World Models). Which job the network does depends only on where in this
+square you sample.</p>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 340" role="img" aria-label="Square of noise levels: actions clean gives the world model, frames at pure noise gives the policy, the diagonal gives joint generation">
+  <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="neutral" x="90" y="40" width="250" height="250"/>
+  <rect class="hlfill" x="90" y="40" width="16" height="250"/>
+  <rect class="hlfill" x="90" y="40" width="250" height="16"/>
+  <line class="hl" x1="90" y1="290" x2="340" y2="40"/>
+  <line class="flow" x1="90" y1="300" x2="350" y2="300" marker-end="url(#a4)"/><text x="215" y="324" text-anchor="middle" class="s">action noise level: clean → pure noise</text>
+  <line class="flow" x1="80" y1="290" x2="80" y2="30" marker-end="url(#a4)"/>
+  <text x="66" y="165" text-anchor="middle" class="s" transform="rotate(-90 66 165)">frame / state noise: clean → pure noise</text>
+  <text x="262" y="240" text-anchor="middle" class="s">rest of training:</text><text x="262" y="257" text-anchor="middle" class="s">random pairs</text>
+  <!-- labels -->
+  <rect class="obs" x="420" y="40" width="324" height="70" rx="10"/>
+  <text x="434" y="64" class="b">World model  (left edge: actions clean)</text>
+  <text x="434" y="84" class="s">"If I do these actions, what will I see?"</text><text x="434" y="101" class="s">→ generates the next frames and states</text>
+  <rect class="act" x="420" y="128" width="324" height="70" rx="10"/>
+  <text x="434" y="152" class="b">Policy  (top edge: frames pure noise)</text>
+  <text x="434" y="172" class="s">"What should I do?"</text><text x="434" y="189" class="s">→ generates the actions</text>
+  <rect class="core" x="420" y="216" width="324" height="70" rx="10"/>
+  <text x="434" y="240" class="b">Joint  (diagonal: one shared level)</text>
+  <text x="434" y="260" class="s">Imagine and act together</text><text x="434" y="277" class="s">→ frames, states and actions at once (used on the robot)</text>
+  <path class="flow dash" d="M100 120 C 260 80, 330 80, 418 76" marker-end="url(#a4)"/>
+  <path class="flow dash" d="M300 48 C 360 60, 380 150, 418 162" marker-end="url(#a4)"/>
+  <path class="flow dash" d="M230 150 C 330 180, 360 250, 418 252" marker-end="url(#a4)"/>
+</svg></div>
+<figcaption>In training, a quarter of the samples sit on the left edge, a quarter on the top edge, and the rest anywhere in the square.</figcaption></figure>
+<p>Because every combination is seen in training, the same weights can be asked a different question at inference time just by choosing
+the two noise levels. Nothing about the architecture changes between "world model", "policy" and "both".</p>
+
+<!-- 5. Training -->
+<h2><span class="n">5</span>One training step</h2>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 520" role="img" aria-label="Training flowchart from demonstration episodes to the EMA model">
+  <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="obs" x="170" y="14" width="300" height="42" rx="9"/><text x="320" y="40" text-anchor="middle">demonstrations: frames, joints, actions</text>
+  <rect class="neutral" x="170" y="78" width="300" height="42" rx="9"/><text x="320" y="104" text-anchor="middle">VAE-encode every frame once (cached)</text>
+  <rect class="neutral" x="170" y="142" width="300" height="52" rx="9"/><text x="320" y="164" text-anchor="middle">cut a window: 8 history frames +</text><text x="320" y="183" text-anchor="middle" class="s">targets: next 8 frames, 8 states, 8 actions</text>
+  <rect class="neutral" x="170" y="216" width="300" height="42" rx="9"/><text x="320" y="242" text-anchor="middle">draw two noise levels (25% world, 25% policy)</text>
+  <rect class="core" x="170" y="280" width="300" height="52" rx="9"/><text x="320" y="302" text-anchor="middle">noise the targets; target = velocity v</text><text x="320" y="321" text-anchor="middle" class="s">v = √ᾱ·noise − √(1−ᾱ)·clean  (v-prediction)</text>
+  <rect class="core" x="170" y="354" width="300" height="42" rx="9"/><text x="320" y="380" text-anchor="middle">WAM predicts v for frames, states and actions</text>
+  <rect class="neutral" x="170" y="418" width="300" height="42" rx="9"/><text x="320" y="444" text-anchor="middle">MSE per modality, masked past episode end</text>
+  <rect class="neutral" x="170" y="476" width="300" height="34" rx="9"/><text x="320" y="498" text-anchor="middle">AdamW step + EMA copy for sampling</text>
+  <line class="flow" x1="320" y1="56" x2="320" y2="76" marker-end="url(#a5)"/><line class="flow" x1="320" y1="120" x2="320" y2="140" marker-end="url(#a5)"/>
+  <line class="flow" x1="320" y1="194" x2="320" y2="214" marker-end="url(#a5)"/><line class="flow" x1="320" y1="258" x2="320" y2="278" marker-end="url(#a5)"/>
+  <line class="flow" x1="320" y1="332" x2="320" y2="352" marker-end="url(#a5)"/><line class="flow" x1="320" y1="396" x2="320" y2="416" marker-end="url(#a5)"/>
+  <line class="flow" x1="320" y1="460" x2="320" y2="474" marker-end="url(#a5)"/>
+  <!-- side branch: history corruption -->
+  <rect class="act" x="520" y="236" width="224" height="80" rx="9"/><text x="532" y="260" class="b">corrupt the history</text>
+  <text x="532" y="280" class="s">drop whole frames (20%)</text><text x="532" y="297" class="s">add noise of a random level,</text><text x="532" y="312" class="s">and tell the model the level</text>
+  <path class="flow" d="M470 168 C 630 168, 632 210, 632 234" marker-end="url(#a5)"/>
+  <path class="flow" d="M632 316 C 632 360, 560 375, 472 375" marker-end="url(#a5)"/>
+  <!-- side branch: normalization -->
+  <rect class="st" x="16" y="142" width="130" height="52" rx="9"/><text x="81" y="164" text-anchor="middle" class="s">standardize with</text><text x="81" y="182" text-anchor="middle" class="s">training statistics</text>
+  <line class="flow" x1="146" y1="168" x2="168" y2="168" marker-end="url(#a5)"/>
+</svg></div>
+<figcaption>The whole objective is one sum of three masked MSE losses; everything else is about what goes in.</figcaption></figure>
+<p>The design choices that made the difference, each found the hard way:</p>
+<ul>
+  <li><strong>Velocity (v) instead of noise as the target.</strong> Predicting the noise is standard, but it amplifies small errors at high
+  noise levels. When the model fed on its own generated frames, rollouts blew up. Predicting v fixed it immediately.</li>
+  <li><strong>A corrupted history.</strong> At run time the model conditions on frames it generated itself, which are never perfect.
+  Training on noisy, partly missing history (the trick from GameNGen and DIAMOND) teaches it not to trust the past blindly.</li>
+  <li><strong>Chunks of 8 frames at once.</strong> Generating one frame per call meant 8 chances to compound errors. Chunks roughly halved
+  the drift over long imagined rollouts.</li>
+  <li><strong>Start padding.</strong> Windows that begin before the first frame (repeating it, with "no action" as the past) so that a robot
+  standing still at the start of an episode is not out of distribution.</li>
+</ul>
+
+<!-- 6. Robot loop -->
+<h2><span class="n">6</span>The control loop on a real arm</h2>
+<p>On the SO-101 arm, with only a wrist camera, the model runs in joint mode: every plan contains 8 actions <em>and</em> the 8 frames it
+expects to see, which are shown next to the live camera.</p>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Control loop: camera and joints, encode history, sample a plan, ensemble, execute four actions, repeat; the dream is decoded and shown">
+  <defs><marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="obs" x="16" y="30" width="190" height="56" rx="10"/><text x="111" y="54" text-anchor="middle" class="b">wrist camera + joints</text><text x="111" y="73" text-anchor="middle" class="s">every 1/15 s</text>
+  <rect class="neutral" x="284" y="30" width="190" height="56" rx="10"/><text x="379" y="54" text-anchor="middle">last 8 frames (VAE)</text><text x="379" y="73" text-anchor="middle" class="s">+ DINOv2, state, past actions</text>
+  <rect class="core" x="552" y="30" width="192" height="56" rx="10"/><text x="648" y="54" text-anchor="middle" class="b">sample a plan</text><text x="648" y="73" text-anchor="middle" class="s">10 DDIM steps, joint mode</text>
+  <rect class="act" x="552" y="150" width="192" height="56" rx="10"/><text x="648" y="174" text-anchor="middle">8 actions</text><text x="648" y="193" text-anchor="middle" class="s">joint targets relative to state</text>
+  <rect class="neutral" x="284" y="150" width="190" height="56" rx="10"/><text x="379" y="174" text-anchor="middle">keep the first 4</text><text x="379" y="193" text-anchor="middle" class="s">the rest is replanned</text>
+  <rect class="act" x="16" y="150" width="190" height="56" rx="10"/><text x="111" y="174" text-anchor="middle" class="b">send 4 actions</text><text x="111" y="193" text-anchor="middle" class="s">target = current state + delta</text>
+  <rect class="obs" x="552" y="256" width="192" height="56" rx="10"/><text x="648" y="280" text-anchor="middle">8 imagined frames</text><text x="648" y="299" text-anchor="middle" class="s">VAE decode</text>
+  <rect class="obs" x="284" y="256" width="190" height="56" rx="10"/><text x="379" y="280" text-anchor="middle" class="b">screen + video</text><text x="379" y="299" text-anchor="middle" class="s">live view | dream</text>
+  <line class="flow" x1="206" y1="58" x2="282" y2="58" marker-end="url(#a6)"/>
+  <line class="flow" x1="474" y1="58" x2="550" y2="58" marker-end="url(#a6)"/>
+  <line class="flow" x1="648" y1="86" x2="648" y2="148" marker-end="url(#a6)"/>
+  <line class="flow" x1="552" y1="178" x2="476" y2="178" marker-end="url(#a6)"/>
+  <line class="flow" x1="284" y1="178" x2="208" y2="178" marker-end="url(#a6)"/>
+  <line class="flow" x1="111" y1="150" x2="111" y2="88" marker-end="url(#a6)"/><text x="122" y="124" class="s">repeat</text>
+  <path class="flow dash" d="M744 66 H 754 V 284 H 748" marker-end="url(#a6)"/>
+  <line class="flow" x1="552" y1="284" x2="476" y2="284" marker-end="url(#a6)"/>
+</svg></div>
+<figcaption>Actions are relative to the joint state measured right before each is sent, exactly as in training.</figcaption></figure>
+<figure>
+  <img src="assets/so101_dream.png" alt="Top: real wrist-camera frames; bottom: the model's imagined frames over 30 steps" loading="lazy">
+  <figcaption>Top: the real wrist camera at steps 1, 5, 10, 20 and 30 of a held-out demonstration. Bottom: what the model imagines on its own
+  predictions. Layout and objects hold; fine detail blurs with the horizon.</figcaption>
+</figure>
+<p>The final model stacks the cube in about half of the attempts. Replanning every 4 actions keeps the arm reacting to fresh frames.
+Averaging the overlapping parts of consecutive plans (temporal ensembling, from ACT) helped earlier models, whose plans jittered
+because they read the scene poorly. For the final model it made things worse: once the plans are good, mixing in a plan made from
+an older frame only adds lag.</p>
+
+<!-- 7. Pretrain -->
+<h2><span class="n">7</span>Pretrain broadly, fine-tune narrowly</h2>
+<figure><div class="diagram">
+<svg viewBox="0 0 760 150" role="img" aria-label="Pretraining on community data, fine-tuning on own demonstrations, then the robot">
+  <defs><marker id="a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="obs" x="16" y="34" width="170" height="70" rx="10"/><text x="101" y="58" text-anchor="middle" class="b">community data</text><text x="101" y="77" text-anchor="middle" class="s">236 SO-100/101 datasets</text><text x="101" y="94" text-anchor="middle" class="s">12.6k episodes, wrist only</text>
+  <rect class="core" x="214" y="34" width="160" height="70" rx="10"/><text x="294" y="64" text-anchor="middle" class="b">pretrain</text><text x="294" y="84" text-anchor="middle" class="s">VAE + WAM, ~1 day</text>
+  <rect class="act" x="402" y="34" width="170" height="70" rx="10"/><text x="487" y="58" text-anchor="middle" class="b">fine-tune</text><text x="487" y="77" text-anchor="middle" class="s">91 own demos + DINOv2</text><text x="487" y="94" text-anchor="middle" class="s">keep pretrained normalization</text>
+  <rect class="obs" x="600" y="34" width="144" height="70" rx="10"/><text x="672" y="64" text-anchor="middle" class="b">real robot</text><text x="672" y="84" text-anchor="middle" class="s">stacks ~50% of tries</text>
+  <line class="flow" x1="186" y1="69" x2="212" y2="69" marker-end="url(#a7)"/><line class="flow" x1="374" y1="69" x2="400" y2="69" marker-end="url(#a7)"/>
+  <line class="flow" x1="572" y1="69" x2="598" y2="69" marker-end="url(#a7)"/>
+  <text x="380" y="134" text-anchor="middle" class="s">Trained only on its own scene, the model was sharper offline but fragile on the robot; pretraining made it robust.</text>
+</svg></div>
+<figcaption>A few dozen demonstrations are enough to specialize a model that has already seen hundreds of setups.</figcaption></figure>
+<p>Two details matter when fine-tuning. Keep the pretrained model's normalization statistics: recomputing them from a few dozen
+demonstrations rescaled the joint inputs by about 10×, which the pretrained weights would first have had to unlearn. And scale the
+training steps with the data: with 91 instead of 61 demonstrations at the same step budget, the model was under-trained and
+grasped worse.</p>
+
+<div class="note">
+  <p><strong>Where this goes next.</strong> The weak spot is stability: two plans made a few steps apart still disagree more than they
+  should, and the imagination is not yet reliable enough to plan with. Building on a large pretrained video model, consistent per-step
+  noise levels, and choosing among several imagined futures with a learned value are the natural next steps.</p>
+</div>
+
+<footer>
+  <p>Builds on DiT, latent diffusion, v-prediction, GameNGen, DIAMOND, Unified World Models, Diffusion Policy, ACT and DINOv2, with data from
+  LIBERO, openpi and the LeRobot community. Code, results and every experiment: <a href="https://github.com/Mandred009/Cosmo_Small_WAM">GitHub</a> (MIT).</p>
+</footer>
+</main>
+</body>
+</html>

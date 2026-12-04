@@ -1,23 +1,16 @@
-# Training, data conversion and evaluation.
-torch>=2.0
-numpy>=1.26,<2
+# Python 3.12: WAM training, data conversion, and SO-100/101 rollouts.
+torch>=2.7,<2.12
+numpy>=2,<2.3
 Pillow
-pyyaml
+PyYAML
 tensorboard
 matplotlib
-pyarrow<20  # LIBERO/LeRobot parquet; 20+ requires NumPy 2
-av  # LeRobot video decoding (AV1/H.264)
-huggingface_hub  # downloading datasets
-transformers>=4.45,<5  # instruction embeddings (embed_instructions.py)
+pyarrow
+av
+huggingface-hub
+transformers  # DINOv2 features and Qwen instruction embeddings
 
-# LIBERO simulator (eval_sim.py, benchmark_sim.py, eval_dream.py). Put the LIBERO
-# checkout on the venv's path (see README.md).
-robosuite==1.4.1
-mujoco==3.2.3
-opencv-python>=4.8,<4.12
-bddl==1.0.1
-future
-easydict
-cloudpickle
-gym==0.25.2
-imageio[ffmpeg]
+# Includes recording, ACT training/rollout, and SmolVLA. LeRobot supplies
+# opencv-python-headless, and pygame supplies the WAM preview window.
+lerobot[core-scripts,feetech,smolvla,training]==0.7.0
+pygame>=2.6.1,<3

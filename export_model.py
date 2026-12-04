@@ -4,7 +4,7 @@ Keeps the sampling (EMA) weights, model configs, normalization statistics, instr
 embeddings and the diffusion schedule. Drops optimizer state and training file lists. Both
 files load with torch.load(..., weights_only=True).
 
-    .venv/bin/python export_model.py runs/exp027_hrl_stack_scratch release/cosmo-wam-so101
+    .venv/bin/python export_model.py runs/<run> release/<model name> [--checkpoint last.pt]
 """
 
 import argparse

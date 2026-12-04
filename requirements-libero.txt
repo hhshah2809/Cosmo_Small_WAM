@@ -1,0 +1,22 @@
+# Python 3.11: training, data conversion, and evaluation with the legacy LIBERO simulator.
+torch>=2.0
+numpy>=1.26,<2
+Pillow
+PyYAML
+tensorboard
+matplotlib
+pyarrow<20
+av
+huggingface-hub
+transformers>=4.45,<5
+
+# Add the LIBERO checkout to this environment as described in the README.
+robosuite==1.4.1
+mujoco==3.2.3
+opencv-python>=4.8,<4.12
+bddl==1.0.1
+future
+easydict
+cloudpickle
+gym==0.25.2
+imageio[ffmpeg]

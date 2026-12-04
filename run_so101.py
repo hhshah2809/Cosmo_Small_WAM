@@ -11,11 +11,10 @@ The window shows the live view (left) and the frame the model predicted for the 
 (right). Press q in the window or Ctrl+C in the terminal to stop. Every run is saved as a
 side-by-side MP4 in --out.
 
-Needs a LeRobot environment (pip install lerobot; Python >= 3.12) with this repository on
-the path. The model is a Hugging Face repo, a folder with wam.pt + vae.pt (export_model.py)
-or a train_wam.py run folder.
+Install requirements.txt in a Python 3.12 environment. The model is a Hugging Face repo,
+a folder with wam.pt + vae.pt (export_model.py), or a train_wam.py run folder.
 
-    python run_so101.py <hub repo or folder> --port /dev/ttyACM0 --camera 0 \\
+    python run_so101.py <hub repo or folder> --port /dev/ttyACM0 --camera 0 \
         --robot-id my_follower --task "Pick up one cube and stack it on top of the other cube"
 
 Safety: start with --dry-run (the arm holds still; checks camera, dreams and timing), keep
@@ -35,6 +34,7 @@ import numpy as np
 from PIL import Image
 import torch
 
+from dino import DinoEncoder
 from vae_model import build_vae
 from wam import WAMDiT, wam_sample
 
@@ -136,6 +136,7 @@ def main():
     pad = np.asarray(settings['pad_action'], dtype=np.float32)
     size = vae.image_size
     generator = torch.Generator(device=device).manual_seed(args.seed)
+    dino = DinoEncoder(config['model']['dino_model'], device) if config['model'].get('dino_model') else None
 
     def plan(frames, past, state):
         """Relative action chunk [A, joints] and the dreamed frames [F, size, size, 3] (uint8)."""
@@ -143,9 +144,10 @@ def main():
         history = ((vae.encoder(images)[0] - latent_mean) / latent_std)[None]
         past = ((torch.from_numpy(np.stack(past)).to(device) - a_mean) / a_std)[None]
         state = ((torch.from_numpy(state).to(device) - o_mean) / o_std)[None]
+        features = dino(frames[-1][None]).to(device) if dino else None  # DINO features of the current frame
         sample = lambda mode, actions=None: wam_sample(
             model, (1,) + tuple(history.shape[2:]), (1, chunk, len(a_mean)), len(o_mean), alpha_bars, steps,
-            mode, task_vector, history, past, state, actions=actions, generator=generator)
+            mode, task_vector, history, past, state, actions=actions, generator=generator, dino=features)
         z, actions, _ = sample(args.mode)
         if args.mode == 'policy':  # imagine where these actions lead
             z, _, _ = sample('world', actions)
@@ -175,8 +177,18 @@ def main():
     print(f'"{prompt}" | {args.mode} mode, {steps} DDIM steps, replan every {args.replan}'
           f'{ensemble_description}{" | DRY RUN: arm holds still" if args.dry_run else ""}'
           ' | press q in the window or Ctrl+C in the terminal to stop', flush=True)
+    opencv_window = not args.no_window and (
+        not hasattr(cv2, 'currentUIFramework') or bool(cv2.currentUIFramework())
+    )
+    pygame = None
     step, period = 0, 1 / args.hz
     try:
+        if not args.no_window and not opencv_window:
+            import pygame
+
+            pygame.display.init()
+            window = pygame.display.set_mode((4 * size, 2 * size))
+            pygame.display.set_caption('Cosmo WAM: live | dream')
         while args.max_steps is None or step < args.max_steps:
             start = time.perf_counter()
             deltas, dream = plan(frames, past, state)
@@ -208,8 +220,18 @@ def main():
                     view = cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
                     for x, text in ((10, 'live'), (2 * size + 10, dream_label)):
                         cv2.putText(view, text, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
-                    cv2.imshow('Cosmo WAM: live | dream', view)
-                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                    if opencv_window:
+                        cv2.imshow('Cosmo WAM: live | dream', view)
+                        stop = cv2.waitKey(1) & 0xFF == ord('q')
+                    else:
+                        rgb = cv2.cvtColor(view, cv2.COLOR_BGR2RGB).swapaxes(0, 1)
+                        window.blit(pygame.surfarray.make_surface(rgb), (0, 0))
+                        pygame.display.flip()
+                        stop = any(
+                            event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_q)
+                            for event in pygame.event.get()
+                        )
+                    if stop:
                         raise KeyboardInterrupt
             if step % (10 * args.replan) == 0:
                 print(f'step {step}: planning {planning * 1000:.0f} ms, '
@@ -219,7 +241,10 @@ def main():
     finally:
         writer.release()
         robot.disconnect()
-        cv2.destroyAllWindows()
+        if opencv_window:
+            cv2.destroyAllWindows()
+        if pygame is not None:
+            pygame.display.quit()
         print(f'Saved {step} steps to {video_path.resolve()}')
 
 

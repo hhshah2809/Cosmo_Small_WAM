@@ -1,0 +1,88 @@
+# exp047: copied from config.yaml (exp025 LIBERO recipe); changed lines are marked "# EXP:".
+# Cosmo configuration template: the current recipe (exp008 VAE, exp025 world-action model)
+# on all 40 LIBERO tasks. For an experiment, copy this file and edit only the copy
+# (the experiment guideline is experiment.md on the exp branch). Train in two stages:
+#   .venv/bin/python train_vae.py --config <config>
+#   .venv/bin/python train_wam.py --config <config>
+vae:
+  model:
+    image_size: 256
+    latent_dim: 64  # latent channels; the latent grid is image_size / 2^depth = 16x16
+    depth: 4
+    width: 128  # channels added per level (128, 256, 384, 512)
+    res_blocks: 2  # residual blocks per resolution, in encoder and decoder
+    activation: "relu"
+  train:
+    data_dir: "data/libero_demos"  # every episode_*.npz below this folder
+    camera: "agentview_rgb"  # frames key in the episode files
+    val_dir: "data/libero_demos/put_the_bowl_on_the_plate"  # validate on this folder's held-out split; null: split data_dir
+    split_like_wam: false  # true: the WAM's split (each folder split by episode); ignored when val_dir is set
+    test_tasks: []  # task folders excluded entirely (use wam.train.test_tasks for a clean held-out test)
+    val_fraction: 0.2
+    frame_stride: 4  # keep every Nth training frame (consecutive frames are nearly identical)
+    lr: 1.0e-4
+    batch_size: 16
+    epochs: 12
+    beta: 1.0e-6  # KL weight (MSE is a pixel mean, KL a sum over latents)
+    seed: 42
+    output_dir: "runs/vae"
+
+wam:
+  model:
+    d_model: 512
+    heads: 8
+    no_dit_blocks: 10
+    dropout: 0.0
+    in_channels_z: 64  # = vae.model.latent_dim
+    patch_size: 2
+    seq_len: 64  # frame tokens: (16 / patch_size)^2
+    history_len: 8  # history frames (K)
+    frame_chunk: 8  # future frames and states generated per call (F)
+    action_chunk: 8  # future actions generated per call (A)
+    current_frame: false  # true: also feed the latest frame's latent uncompressed (extra patch-embedding channels)
+    dino_model: null  # e.g. "facebook/dinov2-small": DINOv2 features of the current frame as an extra input (dino.py)
+    cond_mlp: true  # EXP: false -> true (residual MLP mixing the 6 global conditioning embeddings, zero-init)
+    cond_mlp_hidden_dim: 1024  # EXP: 512 -> 1024 (hidden width ablation)
+    cond_mlp_layers: 2  # EXP: 2 linear layers (ablation)
+    no_actions: 7  # LIBERO: 6-D end-effector delta + gripper; SO-101: 6 joints
+    obs_len: 7  # LIBERO eef_pose: position, axis-angle, gripper width; SO-101 state: 6
+  diffusion:  # linear schedule, v-prediction, DDIM sampling
+    num_timesteps: 1000
+    beta_start: 1.0e-4
+    beta_end: 0.02
+  train:
+    data_dir: "data/libero_demos"  # one folder per task; whole folders can be held out as test tasks
+    camera: "agentview_rgb"
+    proprio_source: "eef_pose"  # "eef_pose" (LIBERO) or "state" (recorded state, e.g. LeRobot)
+    relative_actions: false  # train on action minus current state (needs equal action/state dims)
+    pad_action: [0, 0, 0, 0, 0, 0, -1.0]  # raw action for start-padded windows (LIBERO: hold still, gripper open)
+    instruction_embeddings: "data/libero_demos/instruction_embeddings.pt"  # from embed_instructions.py
+    test_tasks:  # task folders held out entirely (generalization test)
+      - put_the_wine_bottle_on_top_of_the_cabinet
+      - pick_up_the_ketchup_and_place_it_in_the_basket
+      - pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate
+      - put_both_moka_pots_on_the_stove
+    val_fraction: 0.2  # held-out episodes of every training task; 0: train on all (val metrics then use training episodes)
+    vae_checkpoint: "runs/vae/best.pt"  # EXP: shared 40-task LIBERO VAE
+    init_checkpoint: null  # fine-tune from this WAM checkpoint
+    keep_init_stats: false  # fine-tune: normalize with the init checkpoint's statistics instead of this data's
+    output_dir: "runs/exp047_cond_mlp_h1024_l2/wam"  # EXP: experiment output folder
+    latent_cache: null  # folder for per-episode latents (float16), reused by later runs with the same VAE
+    lr: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    epochs: 91
+    max_hours: null  # or stop after the epoch that crosses this many hours
+    seed: 42
+    ema_decay: 0.9999  # sampling uses the EMA weights
+    history_noise_max: 0.7  # history noise std ~ U(0, max) in training, embedded as conditioning
+    history_dropout: 0.2  # zero each history frame with this probability in training
+    start_padding: true  # K-1 windows per episode before frame 0 (first frame repeated, pad_action)
+    p_world_mode: 0.25  # share of samples with clean actions (world-model mode)
+    p_policy_mode: 0.25  # share of samples with fully noised observations (policy mode)
+    action_loss_weight: 1.0
+    proprio_loss_weight: 1.0
+    sample_steps: 50  # DDIM steps
+    metric_windows: 256  # windows sampled per epoch for metrics; best.pt = lowest val policy action MSE
+    preview_every: 1  # epochs between sampled metrics/previews
+    save_every: 10  # EMA-only snapshots (epoch_NNN.pt); null: off

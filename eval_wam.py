@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image
 import torch
 
+from dino import DinoEncoder
 from train_wam import WAMDataset
 from vae_model import build_vae
 from wam import WAMDiT, wam_sample
@@ -45,7 +46,10 @@ def checkpoint_dataset(checkpoint, files, vae, device):
         {k: x.cpu() for k, x in v.items()} if isinstance(v, dict) else v.cpu())
     stats = {key: cpu(value) for key, value in checkpoint['stats'].items()}
     model, settings = checkpoint['config']['model'], checkpoint['config']['train']
-    data = WAMDataset(vae, files, settings, model['history_len'], model.get('frame_chunk', 1), model['action_chunk'], device)
+    dino = DinoEncoder(model['dino_model'], device) if model.get('dino_model') else None
+    data = WAMDataset(vae, files, settings, model['history_len'], model.get('frame_chunk', 1), model['action_chunk'], device,
+                      dino=dino)
+    data.dino = dino
     data.text_table = {p: (e - stats['text_mean']) / stats['text_scale'] for p, e in stats['instructions'].items()}
     pad = torch.tensor(settings.get('pad_action', [0, 0, 0, 0, 0, 0, -1.0]), dtype=torch.float32)
     data.pad_action = (pad - stats['action_mean']) / stats['action_std']
@@ -91,8 +95,9 @@ def plot(curves, labels, horizon, path, title, ylabel):
 
 
 @torch.no_grad()
-def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator):
-    """Predicted latents [N, horizon, C, H, W] and normalized states [N, horizon, obs]."""
+def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator, frame_dino=None):
+    """Predicted latents [N, horizon, C, H, W] and normalized states [N, horizon, obs]. A DINO-conditioned
+    model gets the features of its own latest predicted frame (frame_dino: normalized latent -> features)."""
     device = alpha_bars.device
     K, A, F = data.history_len, data.action_chunk, model.frame_chunk
     episodes = [data.episodes[e] for e, _ in starts]
@@ -100,6 +105,7 @@ def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator):
     state = torch.stack([ep['proprio'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device)
     text = torch.stack([data.text_table[ep['prompt']] for ep in episodes]).to(device)
     C = history.shape[2]
+    dino = torch.stack([ep['dino'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device) if frame_dino else None
     chunk = lambda ep, i: ep['actions'][torch.arange(i - 1, i - 1 + A).clamp_max(len(ep['actions']) - 1)]
     frames, states = [], []
     for k in range(horizon):
@@ -109,11 +115,13 @@ def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator):
             actions = torch.stack([chunk(ep, i) for ep, i in zip(episodes, index)]).to(device)
             z_chunk, _, s_chunk = wam_sample(model, history.shape[:1] + history.shape[2:], actions.shape, state.shape[-1],
                                              alpha_bars, steps, 'world', text, history, past, state,
-                                             actions=actions, generator=generator)
+                                             actions=actions, generator=generator, dino=dino)
         z, state = z_chunk[:, (k % F) * C:(k % F + 1) * C], s_chunk[:, k % F]  # own state fed back
         frames.append(z)
         states.append(state)
         history = torch.cat([history[:, 1:], z[:, None]], dim=1)
+        if frame_dino:
+            dino = frame_dino(z).to(device)
     return torch.stack(frames, 1), torch.stack(states, 1)
 
 
@@ -144,6 +152,7 @@ def main():
     frames = {e: np.load(data.files[e])[settings['camera']] for e in rollout_episodes}
     real = lambda e, i: torch.from_numpy(frames[e][i]).permute(2, 0, 1).float().div(255).to(device)
     decode = lambda z: vae.decoder(z * latent_std + latent_mean).clamp(0, 1)
+    frame_dino = (lambda z: data.dino((decode(z) * 255).round().byte().permute(0, 2, 3, 1))) if data.dino else None
     to_uint8 = lambda image: (image.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
     out_dir = args.run_dir / 'wam' / ('eval' if args.checkpoint == 'best.pt' else f'eval_{Path(args.checkpoint).stem}')
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -156,7 +165,7 @@ def main():
     generator = torch.Generator(device=device).manual_seed(args.seed)
     for b in range(0, len(starts), args.batch_size):
         batch = starts[b:b + args.batch_size]
-        latents, states = world_rollout(model, data, batch, args.horizon, alpha_bars, steps, generator)
+        latents, states = world_rollout(model, data, batch, args.horizon, alpha_bars, steps, generator, frame_dino)
         last = torch.stack([real(e, s + K - 1) for e, s in batch])
         start_state = torch.stack([raw_states[e][s + K - 1] for e, s in batch]).to(device)
         for k in range(args.horizon):
@@ -198,7 +207,7 @@ def main():
             _, actions, _ = wam_sample(model, batch['history'].shape[:1] + batch['history'].shape[2:],
                                        batch['actions'].shape, batch['proprio'].shape[-1], alpha_bars, steps, mode,
                                        batch['text'], batch['history'], batch['past_actions'], batch['proprio'],
-                                       generator=torch.Generator(device=device).manual_seed(args.seed))
+                                       dino=batch.get('dino'), generator=torch.Generator(device=device).manual_seed(args.seed))
             predictions[mode] = actions * a_std + a_mean
         for key, prediction in predictions.items():
             error = (prediction - truth) ** 2
